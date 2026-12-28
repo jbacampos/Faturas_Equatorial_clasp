@@ -1,0 +1,31 @@
+# Arquivos do clasp versionados intencionalmente (NÃO ignorar):
+#   Código.js, appsscript.json, .clasp.json (contém apenas o scriptId, sem credencial)
+
+# Credenciais do clasp / Google — nunca versionar
+# (o OAuth do clasp fica em ~/.clasprc.json, fora do repositório)
+.clasprc.json
+.clasprc
+credentials*.json
+token*.json
+*token*.json
+.env
+.env.*
+!.env.example
+
+# Dependências e artefatos locais
+node_modules/
+dist/
+build/
+*.log
+*.tmp
+*.bak
+*~
+
+# Arquivos de sistema / editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
