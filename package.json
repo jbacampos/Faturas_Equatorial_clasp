@@ -1,0 +1,24 @@
+{
+  "name": "equatorial-downloader",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Equatorial Downloader — Google Apps Script via clasp (código em Código.js). Testes locais em tests/ (Node, sem dependências).",
+  "scripts": {
+    "test": "node --test tests/"
+  },
+  "main": "Código.js",
+  "directories": {
+    "test": "tests"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jbacampos/Faturas_Equatorial_clasp.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "bugs": {
+    "url": "https://github.com/jbacampos/Faturas_Equatorial_clasp/issues"
+  },
+  "homepage": "https://github.com/jbacampos/Faturas_Equatorial_clasp#readme"
+}

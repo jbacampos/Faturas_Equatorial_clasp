@@ -1,0 +1,54 @@
+{
+  "01-sitio-12-2026.txt": {
+    "uc": "1.781.447.010-31",
+    "tipoIdentificacao": "EXTRAÍDA DO DOCUMENTO",
+    "numeroBase": "",
+    "dv10": "",
+    "endereco": "ET TERRA DURA , 26394, MARIANA PIMENTEL - RS",
+    "competencia": "12/2026",
+    "vencimento": "10/12/2026",
+    "valor": 86.03,
+    "unidade": "Sítio",
+    "status": "IDENTIFICADA",
+    "observacoes": "Layout atual: quadro de resumo reconhecido. Leiaute D (SAP): extraído pelo extrator específico. "
+  },
+  "02-sitio-7054542-11-2016.txt": {
+    "uc": "1.781.447.010-31",
+    "tipoIdentificacao": "IDENTIFICAÇÃO ANTIGA (BASE+DV10) + UC DO CADASTRO",
+    "numeroBase": "7054542",
+    "dv10": "1",
+    "endereco": "EST TERRA DURA 26394, MARIANA PIMENTEL",
+    "competencia": "11/2016",
+    "vencimento": "18/11/2016",
+    "valor": 143.74,
+    "unidade": "Sítio",
+    "status": "IDENTIFICADA POR UNIDADE",
+    "observacoes": "Leiaute A (Crystal Reports): identificação histórica base+DV10; numeroInstalacao não é UC moderna. "
+  },
+  "03-baviera903-2496159-11-2016.txt": {
+    "uc": "305.778.010-95",
+    "tipoIdentificacao": "IDENTIFICAÇÃO ANTIGA (BASE+DV10) + UC DO CADASTRO",
+    "numeroBase": "2496159",
+    "dv10": "1",
+    "endereco": "RUA GEN COUTO DE MAGALHAES 1155 AP 0903, PORTO ALEGRE",
+    "competencia": "11/2016",
+    "vencimento": "01/12/2016",
+    "valor": 155.65,
+    "unidade": "Baviera 903",
+    "status": "IDENTIFICADA POR UNIDADE",
+    "observacoes": "Leiaute A (Crystal Reports): identificação histórica base+DV10; numeroInstalacao não é UC moderna. "
+  },
+  "04-baviera903-2496159-12-2026.txt": {
+    "uc": "305.778.010-95",
+    "tipoIdentificacao": "EXTRAÍDA DO DOCUMENTO",
+    "numeroBase": "",
+    "dv10": "",
+    "endereco": "R. GEN COUTO DE MAGALHAES , 1155 , AP 00903, PORTO ALEGRE - RS",
+    "competencia": "12/2026",
+    "vencimento": "05/01/2027",
+    "valor": 163.93,
+    "unidade": "Baviera 903",
+    "status": "IDENTIFICADA",
+    "observacoes": "Layout atual: quadro de resumo reconhecido. Leiaute D (SAP): extraído pelo extrator específico. "
+  }
+}

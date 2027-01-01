@@ -1,0 +1,7 @@
+# Não enviar ao Google Apps Script via clasp push:
+# infraestrutura local de testes e originais das faturas.
+package.json
+tests/
+tests/**
+PDFs/
+PDFs/**

@@ -8,6 +8,9 @@ function inventariarFaturas() {
   // Formatos de UC encontrados até agora:
   // 1.781.447.010-31
   // 305.778.010-95
+  // NOTA: diagnóstico legado (não grava planilha). O filtro de CPF e a
+  // canonicalização vivem em coletarUCsMascaradas()/ehCPFmascarado() abaixo;
+  // aqui o regex é apenas para varredura rápida do assunto.
   const REGEX_UC = /\b\d{1,3}(?:\.\d{3}){2,3}-\d{2}\b/g;
 
   const REGEX_COMPETENCIA = /\b(0[1-9]|1[0-2])\/(20\d{2})\b/g;
@@ -396,14 +399,9 @@ function calcularDV10(numeroBase) {
   return String((10 - (soma % 10)) % 10);
 }
 
-/**
- * Monta a identificação completa da instalação.
- */
-function montarUC_DV10(numeroBase) {
-  const base = String(numeroBase).replace(/\D/g, '');
-
-  return base + calcularDV10(base);
-}
+// NOTA (31/08/2026): montarUC_DV10() foi removida em favor de
+// validarInstalacaoDV10()/ucPorInstalacao(); a composição base+DV10 vive
+// em extrairLeiauteA/cadastro. Mantida apenas a checagem em testarDV10.
 
 
 
@@ -417,7 +415,7 @@ function testarDV10() {
   let aprovados = 0;
 
   for (const exemplo of exemplos) {
-    const resultado = montarUC_DV10(exemplo.base);
+    const resultado = exemplo.base + calcularDV10(exemplo.base);
     const passou = resultado === exemplo.esperado;
 
     if (passou) aprovados++;
@@ -451,9 +449,10 @@ const HIST_CONFIG = {
     'label:Faturas from:(ContaPorEmail@ceee.com.br) ' +
     'has:attachment filename:pdf',
 
-  LIMITE_POR_EXECUCAO: 8,
+  LIMITE_POR_EXECUCAO: 20,
   NOME_PLANILHA: 'Equatorial Downloader - Inventário Histórico',
-  PROPRIEDADE_PLANILHA: 'EQUATORIAL_HIST_SPREADSHEET_ID'
+  PROPRIEDADE_PLANILHA: 'EQUATORIAL_HIST_SPREADSHEET_ID',
+  TAMANHO_PAGINA: 100
 };
 
 
@@ -467,7 +466,7 @@ function obterPlanilhaHistorica() {
   );
 
   if (id) {
-    return SpreadsheetApp.openById(id);
+    return obterPlanilhaHistoricaPorId(id);
   }
 
   const planilha = SpreadsheetApp.create(
@@ -491,7 +490,10 @@ function obterPlanilhaHistorica() {
     'Vencimento',
     'Valor',
     'Status',
-    'Observações'
+    'Observações',
+    'Unidade',
+    'Número da instalação',
+    'Layout'
   ]);
 
   aba.setFrozenRows(1);
@@ -508,74 +510,93 @@ function obterPlanilhaHistorica() {
 
 
 /**
- * Calcula DV10 (Luhn).
+ * Abre uma planilha por ID explícito, sem acessar Script Properties.
+ * É o caminho usado pelo smoke test da coluna P (planilha temporária).
  */
-function calcularDV10(numeroBase) {
-  const numero = String(numeroBase).replace(/\D/g, '');
-
-  if (!numero) {
-    throw new Error('Número-base inválido.');
-  }
-
-  let soma = 0;
-  let dobrar = true;
-
-  for (let i = numero.length - 1; i >= 0; i--) {
-    let digito = Number(numero[i]);
-
-    if (dobrar) {
-      digito *= 2;
-      if (digito > 9) digito -= 9;
-    }
-
-    soma += digito;
-    dobrar = !dobrar;
-  }
-
-  return String((10 - (soma % 10)) % 10);
+function obterPlanilhaHistoricaPorId(idPlanilha) {
+  return SpreadsheetApp.openById(idPlanilha);
 }
 
+function obterAbaHistoricaPorId(idPlanilha) {
+  const planilha = obterPlanilhaHistoricaPorId(idPlanilha);
+  const aba = planilha.getSheetByName('Inventário');
+
+  if (!aba) {
+    throw new Error('A aba Inventário não foi encontrada na planilha informada.');
+  }
+
+  return aba;
+}
+
+// Decisão pura sobre P1 (testável localmente, sem Sheets):
+// vazia -> CRIAR; cabeçalho exato -> OK; qualquer outro -> INTERROMPER.
+function decidirCabecalhoP(valorP1) {
+  if (!valorP1) {
+    return 'CRIAR';
+  }
+  return String(valorP1) === 'Número da instalação' ? 'OK' : 'INTERROMPER';
+}
+
+// Coluna Q ("Layout"): registra versaoLayout de cada fatura.
+// Mesma disciplina da coluna P: vazia -> CRIAR; exato -> OK; outro -> parar.
+function decidirCabecalhoQ(valorQ1) {
+  if (!valorQ1) {
+    return 'CRIAR';
+  }
+  return String(valorQ1) === 'Layout' ? 'OK' : 'INTERROMPER';
+}
+
+function aplicarCabecalhoQ(aba) {
+  const q1 = aba.getRange(1, 17).getValue();
+  const decisao = decidirCabecalhoQ(q1);
+
+  if (decisao === 'CRIAR') {
+    aba.getRange(1, 17).setValue('Layout');
+  } else if (decisao === 'INTERROMPER') {
+    Logger.log(
+      'ATENÇÃO: Q1 contém "' + q1 + '" em vez de "Layout"; ' +
+      'gravação de novos registros interrompida nesta execução.'
+    );
+    return false;
+  }
+
+  return true;
+}
+
+// Aplica a decisão da coluna P numa aba já resolvida. Retorna false
+// (sem escrever nada) quando P1 tem conteúdo divergente.
+function aplicarCabecalhoP(aba) {
+  const p1 = aba.getRange(1, 16).getValue();
+  const decisao = decidirCabecalhoP(p1);
+
+  if (decisao === 'CRIAR') {
+    aba.getRange(1, 16).setValue('Número da instalação');
+  } else if (decisao === 'INTERROMPER') {
+    Logger.log(
+      'ATENÇÃO: P1 contém "' + p1 + '" em vez de "Número da instalação"; ' +
+      'gravação de novos registros interrompida nesta execução.'
+    );
+    return false;
+  }
+
+  return true;
+}
 
 /**
- * Extrai competência em formatos antigos e recentes.
+ * Smoke test da coluna P numa planilha temporária informada pelo ID:
+ * não lê/escreve Script Properties, não chama Gmail nem processa PDFs.
+ * Retorna true se o processamento na planilha informada pode prosseguir.
  */
-function extrairCompetenciaHistorica(texto) {
-  const t = texto.toUpperCase();
-
-  const meses = {
-    JAN: '01', FEV: '02', MAR: '03',
-    ABR: '04', MAI: '05', JUN: '06',
-    JUL: '07', AGO: '08', SET: '09',
-    OUT: '10', NOV: '11', DEZ: '12'
-  };
-
-  let m = t.match(
-    /\b(JAN|FEV|MAR|ABR|MAI|JUN|JUL|AGO|SET|OUT|NOV|DEZ)[A-Z]*\/(20\d{2})\b/
-  );
-
-  if (m) return meses[m[1]] + '/' + m[2];
-
-  m = t.match(/\b(0[1-9]|1[0-2])\/(20\d{2})\b/);
-
-  if (m) return m[1] + '/' + m[2];
-
-  m = t.match(
-    /FATURA DO MÊS DE (JANEIRO|FEVEREIRO|MARÇO|ABRIL|MAIO|JUNHO|JULHO|AGOSTO|SETEMBRO|OUTUBRO|NOVEMBRO|DEZEMBRO) DE (20\d{2})/
-  );
-
-  if (m) {
-    const nomes = {
-      JANEIRO:'01', FEVEREIRO:'02', MARÇO:'03',
-      ABRIL:'04', MAIO:'05', JUNHO:'06',
-      JULHO:'07', AGOSTO:'08', SETEMBRO:'09',
-      OUTUBRO:'10', NOVEMBRO:'11', DEZEMBRO:'12'
-    };
-
-    return nomes[m[1]] + '/' + m[2];
+function prepararCabecalhoPSmoke(idPlanilha) {
+  if (!idPlanilha || !String(idPlanilha).trim()) {
+    throw new Error('Informe o ID da planilha temporária.');
   }
-
-  return '';
+  return aplicarCabecalhoP(obterAbaHistoricaPorId(idPlanilha));
 }
+
+// NOTA (31/08/2026): a segunda definição de calcularDV10() e
+// extrairCompetenciaHistorica() (sem chamadores) foram removidas;
+// calcularDV10() segue definida uma única vez (linha ~371).
 
 
 /**
@@ -601,22 +622,188 @@ function normalizarTextoHistorico(texto) {
 }
 
 
+/**
+ * Identifica a versão do leiaute por marcadores estruturais do texto
+ * normalizado. Retorna 'A', 'B', 'C', 'D' ou 'DESCONHECIDO' (vazio,
+ * evidências insuficientes ou empate/conflito entre versões).
+ * Evidência complementar do D: "C.C:" (não decisiva isoladamente).
+ */
+function identificarVersaoLayout(textoNormalizado) {
+  const t = normalizarTextoHistorico(textoNormalizado || '');
+
+  if (!t) {
+    return 'DESCONHECIDO';
+  }
+
+  const valorCobrado = /VALOR COBRADO\s*\(R\$\)/.test(t);
+  const unidadeLeitura = /UNIDADE DE LEITURA/.test(t);
+  const uc8digitos = /\bUC\s*:\s*\d{8}\b/.test(t);
+
+  // Leiaute C sem o bloco DANFE (overlay "Nome do cliente: ... UC : ..."):
+  // algumas faturas C de 2024 saíram sem esse bloco (ex.:
+  // 01-202445406852781.pdf, 01-202445214690415.pdf). O corpo é o mesmo do
+  // C (plpdf 4.9.6): a instalação aparece isolada após o número da tensão
+  // ("127-127 117 133 <instalação>") e competência/vencimento/valor vêm da
+  // linha "mm/aaaa dd/mm/aaaa R$valor" logo após o endereço. O marcador
+  // isolado (tensão + 8 dígitos) é o que distingue esse caso do B/talão.
+  const instalacaoIsolada =
+    /\b\d{3}-\d{3}\s+\d{3}\s+\d{3}\s+TIPO DE TARIFA:[A-Z_0-9 ]*?\s+\d{8}\b/.test(t);
+  const linhaResumoC =
+    /\b(?:0[1-9]|1[0-2])\/20\d{2}\s+\d{2}\/\d{2}\/\d{4}\s+R\$\s*[\d.]+,\d{2}/.test(t);
+  const ehCSemBloco =
+    !valorCobrado &&
+    !unidadeLeitura &&
+    instalacaoIsolada &&
+    linhaResumoC;
+
+  const ehD = valorCobrado && unidadeLeitura;
+  const ehC = uc8digitos && valorCobrado && !unidadeLeitura;
+  const ehB = uc8digitos &&
+    /MES\/ANO\s+(?:0[1-9]|1[0-2])\/20\d{2}/.test(t) &&
+    /VENCIMENTO/.test(t) &&
+    /VALOR A PAGAR/.test(t);
+  const ehA = /FATURA DO MES DE\s+[A-Z]{3,9}\s+DE\s+20\d{2}/.test(t) &&
+    /CODIGO DEBITO EM CONTA CORRENTE/.test(t);
+
+  const candidatos = [
+    ehA ? 'A' : '',
+    ehB ? 'B' : '',
+    (ehC || ehCSemBloco) ? 'C' : '',
+    ehD ? 'D' : ''
+  ].filter(v => v !== '');
+
+  return candidatos.length === 1 ? candidatos[0] : 'DESCONHECIDO';
+}
+
+
+// Cadastro central de unidades conhecidas — fonte única para instalações,
+// bases históricas, DV10 correspondente e UCs modernas mascaradas.
+// enderecoReferencia é registro cadastral (não usado na extração, que é
+// sempre documental e específica por leiaute).
+const CADASTRO_INSTALACOES = {
+  '70545421': {
+    numeroBase: '7054542', dv10: '1', unidade: 'Sítio', uc: '1.781.447.010-31',
+    enderecoReferencia: 'Estrada Terra Dura, 26394, Mariana Pimentel - RS'
+  },
+  '24961591': {
+    numeroBase: '2496159', dv10: '1', unidade: 'Baviera 903', uc: '305.778.010-95',
+    enderecoReferencia: 'Rua Gen. Couto de Magalhães, 1155, apartamento 0903, Porto Alegre - RS'
+  },
+  '25213679': {
+    numeroBase: '2521367', dv10: '9', unidade: 'Baviera 904', uc: '306.541.010-20',
+    enderecoReferencia: 'Rua Gen. Couto de Magalhães, 1155, apartamento 0904, Porto Alegre - RS'
+  }
+};
+
+// Mapa inverso UC mascarada -> unidade, derivado do cadastro central.
+const CADASTRO_UCS_MODERNAS = {};
+for (const instalacao of Object.keys(CADASTRO_INSTALACOES)) {
+  const registro = CADASTRO_INSTALACOES[instalacao];
+  CADASTRO_UCS_MODERNAS[registro.uc] = registro.unidade;
+}
+
+function unidadePorInstalacao(numeroInstalacao) {
+  const reg = CADASTRO_INSTALACOES[String(numeroInstalacao || '')];
+  return reg ? reg.unidade : '';
+}
+
+function unidadePorNumeroBase(numeroBase) {
+  const base = String(numeroBase || '');
+  for (const instalacao of Object.keys(CADASTRO_INSTALACOES)) {
+    if (CADASTRO_INSTALACOES[instalacao].numeroBase === base) {
+      return CADASTRO_INSTALACOES[instalacao].unidade;
+    }
+  }
+  return '';
+}
+
+function unidadePorUC(uc) {
+  return CADASTRO_UCS_MODERNAS[normalizarUCmascarada(uc)] || '';
+}
+
+function ucPorInstalacao(numeroInstalacao) {
+  const reg = CADASTRO_INSTALACOES[String(numeroInstalacao || '')];
+  return reg ? reg.uc : '';
+}
+
+
+// UC mascarada: aceita espaços ao redor do hífen e travessão (frequentes
+// no OCR); a canonicalização produz sempre a forma "1.781.447.010-31".
+const REGEX_UC_MASCARADA = /\b\d{1,3}(?:\.\d{3}){2,3}\s*[-–—]\s*\d{2}\b/g;
+
+// Remove espaços e padroniza separadores da UC mascarada para a forma
+// canônica. Retorna '' para entrada vazia ou fora do formato.
+function normalizarUCmascarada(uc) {
+  const limpo = String(uc || '')
+    .replace(/[–—]/g, '-')
+    .replace(/\s+/g, '')
+    .trim();
+  return /^\d{1,3}(?:\.\d{3}){2,3}-\d{2}$/.test(limpo) ? limpo : '';
+}
+
+// Dígitos verificadores de CPF: distingue um CPF completo impresso
+// (ex.: 449.126.250-00) de uma UC mascarada, que tem o mesmo desenho mas
+// NÃO satisfaz os dois dígitos verificadores do CPF.
+function ehCPFmascarado(uc) {
+  const d = String(uc || '').replace(/\D/g, '');
+  if (d.length !== 11) return false;
+  if (/^(\d)\1{10}$/.test(d)) return true;
+
+  let soma = 0;
+  for (let i = 0; i < 9; i++) soma += Number(d[i]) * (10 - i);
+  const resto1 = soma % 11;
+  const dv1 = resto1 < 2 ? 0 : 11 - resto1;
+  if (dv1 !== Number(d[9])) return false;
+
+  soma = 0;
+  for (let i = 0; i < 10; i++) soma += Number(d[i]) * (11 - i);
+  const resto2 = soma % 11;
+  const dv2 = resto2 < 2 ? 0 : 11 - resto2;
+  return dv2 === Number(d[10]);
+}
+
+// Lista as UCs mascaradas candidatas de um texto já normalizado, na forma
+// canônica e sem duplicidades. CPF completo é rejeitado (nunca é UC).
+function coletarUCsMascaradas(textoNormalizado) {
+  const brutas = String(textoNormalizado || '').match(REGEX_UC_MASCARADA) || [];
+  const canonicas = [];
+  for (const bruta of brutas) {
+    const uc = normalizarUCmascarada(bruta);
+    if (!uc || ehCPFmascarado(uc)) continue;
+    if (canonicas.indexOf(uc) === -1) canonicas.push(uc);
+  }
+  return canonicas;
+}
+
+// Validação de uma instalação de 8 dígitos pelo DV10 (base de 7 + DV).
+// Aceita apenas o formato exato de 8 dígitos com DV conferindo.
+function validarInstalacaoDV10(instalacao) {
+  const numero = String(instalacao || '').replace(/\D/g, '');
+  if (!/^\d{8}$/.test(numero)) return false;
+  return calcularDV10(numero.slice(0, 7)) === numero.charAt(7);
+}
+
+// Fallback comum por endereço já extraído (regra compartilhada pelos
+// extratores; a extração do endereço em si continua específica por leiaute).
+function identificarUnidadePorEndereco(endereco) {
+  const e = String(endereco || '');
+  if (/TERRA DURA|MARIANA PIMENTEL/i.test(e)) return 'Sítio';
+  if (/GEN.*COUTO/i.test(e) && /AP.*0?903\b/i.test(e)) return 'Baviera 903';
+  if (/GEN.*COUTO/i.test(e) && /AP.*0?904\b/i.test(e)) return 'Baviera 904';
+  return '';
+}
+
+
 function classificarUnidadeHistorica(texto, nomeArquivo, assunto) {
   const t = normalizarTextoHistorico(
     [texto, nomeArquivo, assunto].join(' ')
   );
 
-  // Identificadores modernos conhecidos.
-  if (t.includes('1.781.447.010-31')) {
-    return 'Sítio';
-  }
-
-  if (t.includes('305.778.010-95')) {
-    return 'Baviera 903';
-  }
-
-  if (t.includes('306.541.010-20')) {
-    return 'Baviera 904';
+  // Identificadores modernos conhecidos (cadastro central).
+  for (const uc of Object.keys(CADASTRO_UCS_MODERNAS)) {
+    if (t.includes(uc)) {
+      return CADASTRO_UCS_MODERNAS[uc];
+    }
   }
 
   // Endereços.
@@ -641,15 +828,14 @@ function classificarUnidadeHistorica(texto, nomeArquivo, assunto) {
     return 'Baviera 904';
   }
 
-  // Códigos de débito antigos: referências auxiliares.
+  // Códigos de débito antigos: referências auxiliares (bases do cadastro).
   const nome = String(nomeArquivo || '');
 
-  if (/^7054542(?:_|\.|$)/i.test(nome)) {
-    return 'Sítio';
-  }
-
-  if (/^2496159(?:_|\.|$)/i.test(nome)) {
-    return 'Baviera 903';
+  for (const instalacao of Object.keys(CADASTRO_INSTALACOES)) {
+    const base = CADASTRO_INSTALACOES[instalacao].numeroBase;
+    if (new RegExp('^' + base + '(?:_|\\.|$)').test(nome)) {
+      return CADASTRO_INSTALACOES[instalacao].unidade;
+    }
   }
 
   return 'NÃO IDENTIFICADA';
@@ -674,6 +860,462 @@ function converterValorHistorico(valor) {
 }
 
 
+/**
+ * Extrator do leiaute B (plpdf 2.3.1): talão com UC:/MES/ANO/VENCIMENTO/
+ * VALOR A PAGAR na primeira página. O campo "UC:" aqui é o número da
+ * instalação (8 dígitos), não uma UC moderna mascarada. Preenche o
+ * objeto resultado; uc/numeroBase/dv10 permanecem vazios neste leiaute.
+ */
+function extrairLeiauteB(original, t, resultado) {
+  const instalacao = t.match(/\bUC\s*:\s*(\d{8})\b/);
+  if (instalacao) {
+    if (validarInstalacaoDV10(instalacao[1])) {
+      resultado.numeroInstalacao = instalacao[1];
+      if (ucPorInstalacao(resultado.numeroInstalacao)) {
+        resultado.uc = ucPorInstalacao(resultado.numeroInstalacao);
+        resultado.tipoIdentificacao = 'UC DO CADASTRO (INSTALAÇÃO DO DOCUMENTO)';
+      } else {
+        resultado.tipoIdentificacao = 'INSTALAÇÃO DO DOCUMENTO';
+      }
+    } else {
+      resultado.observacoes +=
+        'Instalação após "UC:" rejeitada (DV10 inválido). ';
+    }
+  }
+
+  const competencia = t.match(
+    /\bMES\/ANO\s+((?:0[1-9]|1[0-2])\/(?:20\d{2}))\b/
+  );
+  if (competencia) {
+    resultado.competencia = competencia[1];
+  }
+
+  const vencimento = t.match(/\bVENCIMENTO\s+(\d{2}\/\d{2}\/\d{4})\b/);
+  if (vencimento) {
+    resultado.vencimento = vencimento[1];
+  }
+
+  const valor = t.match(/\bVALOR A PAGAR\s+R\$\s*([\d.]+,\d{2})/);
+  if (valor) {
+    resultado.valor = converterValorHistorico(valor[1]);
+  }
+
+  // Endereço da primeira unidade: primeira linha de logradouro, sem o
+  // trecho BAIRRO: (linha própria ou no meio da linha) e sem a página 2.
+  const linhas = String(original || '').split(/\r?\n/);
+  let idxRua = -1;
+  for (let i = 0; i < linhas.length; i++) {
+    if (/^\s*(?:EST(?:RADA)?|ET|RUA)\s+/i.test(linhas[i])) {
+      idxRua = i;
+      break;
+    }
+  }
+
+  if (idxRua >= 0) {
+    let rua = linhas[idxRua].trim();
+    let cidade = '';
+
+    const cidadeNaRua = rua.match(/([A-ZÀ-Þ][A-Za-zÀ-ÿ ]+-\s*[A-Z]{2})\s*$/);
+    if (cidadeNaRua && /BAIRRO\s*:/i.test(rua)) {
+      cidade = cidadeNaRua[1].trim();
+    }
+
+    rua = rua.split(/\s*BAIRRO\s*:/i)[0].trim().replace(/[-,]\s*$/, '').trim();
+
+    if (!cidade) {
+      for (let j = idxRua + 1; j < Math.min(idxRua + 4, linhas.length); j++) {
+        const linha = linhas[j].trim();
+        if (/BAIRRO\s*:/i.test(linha)) continue;
+        if (/-\s*[A-Z]{2}\s*$/.test(linha)) {
+          cidade = linha;
+          break;
+        }
+      }
+    }
+
+    resultado.endereco = (cidade ? rua + ', ' + cidade : rua)
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // Unidade (decisão b): instalação validada/cadastrada é a âncora;
+  // endereço é apenas fallback. A ausência de um também não mascara erro.
+  if (unidadePorInstalacao(resultado.numeroInstalacao)) {
+    resultado.unidade = unidadePorInstalacao(resultado.numeroInstalacao);
+  } else if (identificarUnidadePorEndereco(resultado.endereco)) {
+    resultado.unidade = identificarUnidadePorEndereco(resultado.endereco);
+  }
+
+  resultado.observacoes +=
+    'Leiaute B (plpdf 2.3.1): extraído pelo extrator específico. ';
+}
+
+
+/**
+ * Extrator do leiaute C (plpdf 4.9.6): cabeçalho com UC:/Competência:/
+ * Vencimento:/Valor cobrado (R$) e tabela de faturamento na primeira
+ * página. O token após "UC:" é a instalação (8 dígitos), não UC moderna.
+ * Competência/vencimento/valor vêm exclusivamente da linha da tabela
+ * (<mês>/<ano> <vencimento> R$<valor>); a data após o rótulo
+ * "Competência:" do cabeçalho é a emissão e nunca é usada como tal.
+ */
+function extrairLeiauteC(original, t, resultado) {
+  // Instalação: primariamente após "UC:" (overlay DANFE). Sem esse bloco
+  // (faturas C de 2024 sem o overlay — ver identificarVersaoLayout), a
+  // instalação aparece como número isolado de 8 dígitos logo após o
+  // número da tensão ("127-127 117 133"), no cabeçalho da titular.
+  let instalacao = t.match(/\bUC\s*:\s*(\d{8})\b/);
+  if (!instalacao) {
+    instalacao = t.match(/\b\d{3}-\d{3}\s+\d{3}\s+\d{3}\s+TIPO DE TARIFA:[A-Z_0-9 ]*?\s+(\d{8})\b/);
+  }
+  if (instalacao) {
+    if (validarInstalacaoDV10(instalacao[1])) {
+      resultado.numeroInstalacao = instalacao[1];
+      if (ucPorInstalacao(resultado.numeroInstalacao)) {
+        resultado.uc = ucPorInstalacao(resultado.numeroInstalacao);
+        resultado.tipoIdentificacao = 'UC DO CADASTRO (INSTALAÇÃO DO DOCUMENTO)';
+      } else {
+        resultado.tipoIdentificacao = 'INSTALAÇÃO DO DOCUMENTO';
+      }
+    } else {
+      resultado.observacoes +=
+        'Instalação após "UC:" rejeitada (DV10 inválido). ';
+    }
+  }
+
+  const meses = {
+    JANEIRO: '01', FEVEREIRO: '02', MARCO: '03', ABRIL: '04',
+    MAIO: '05', JUNHO: '06', JULHO: '07', AGOSTO: '08',
+    SETEMBRO: '09', OUTUBRO: '10', NOVEMBRO: '11', DEZEMBRO: '12'
+  };
+  const linhaTabela = t.match(
+    /\b(?:(JANEIRO|FEVEREIRO|MARCO|ABRIL|MAIO|JUNHO|JULHO|AGOSTO|SETEMBRO|OUTUBRO|NOVEMBRO|DEZEMBRO)|(0[1-9]|1[0-2]))\/(20\d{2})\s+(\d{2}\/\d{2}\/\d{4})\s+R\$\s*([\d.]+,\d{2})/
+  );
+
+  if (linhaTabela) {
+    resultado.competencia = linhaTabela[1]
+      ? meses[linhaTabela[1]] + '/' + linhaTabela[3]
+      : linhaTabela[2] + '/' + linhaTabela[3];
+    resultado.vencimento = linhaTabela[4];
+    resultado.valor = converterValorHistorico(linhaTabela[5]);
+  } else {
+    // Sem o bloco DANFE, a competência/vencimento/valor vêm da linha
+    // "mm/aaaa dd/mm/aaaa R$valor" logo após o endereço da titular
+    // (o token anterior ao valor pode estar colado, ex.: "R$62,57").
+    const linhaResumo = t.match(
+      /\b(0[1-9]|1[0-2])\/(20\d{2})\s+(\d{2}\/\d{2}\/\d{4})\s+R\$\s*([\d.]+,\d{2})/
+    );
+    if (linhaResumo) {
+      resultado.competencia = linhaResumo[1] + '/' + linhaResumo[2];
+      resultado.vencimento = linhaResumo[3];
+      resultado.valor = converterValorHistorico(linhaResumo[4]);
+    }
+  }
+
+  // Endereço da primeira unidade (pág. 1): primeira linha de logradouro
+  // seguida, em até 3 linhas, da cidade-UF; linhas intermediárias
+  // (bairro/localizador) são ignoradas, assim como a segunda página.
+  const linhas = String(original || '').split(/\r?\n/);
+  let idxRua = -1;
+  for (let i = 0; i < linhas.length; i++) {
+    if (/^\s*(?:EST(?:RADA)?|ET|RUA)\s+/i.test(linhas[i])) {
+      idxRua = i;
+      break;
+    }
+  }
+
+  if (idxRua >= 0) {
+    const rua = linhas[idxRua].trim().replace(/[-,]\s*$/, '').trim();
+    let cidade = '';
+
+    for (let j = idxRua + 1; j < Math.min(idxRua + 4, linhas.length); j++) {
+      const mCidade = linhas[j].trim().match(
+        /^([A-ZÀ-Þ][A-Za-zÀ-ÿ ]+-\s*[A-Z]{2})(?:\s+-.*)?$/
+      );
+      if (mCidade) {
+        cidade = mCidade[1].trim();
+        break;
+      }
+    }
+
+    resultado.endereco = (cidade ? rua + ', ' + cidade : rua)
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  // Unidade: instalação conhecida (cabeçalho) tem prioridade sobre
+  // menções posteriores (ex.: UC geradora de outra unidade no corpo).
+  if (unidadePorInstalacao(resultado.numeroInstalacao)) {
+    resultado.unidade = unidadePorInstalacao(resultado.numeroInstalacao);
+  } else if (identificarUnidadePorEndereco(resultado.endereco)) {
+    resultado.unidade = identificarUnidadePorEndereco(resultado.endereco);
+  }
+
+  resultado.observacoes +=
+    'Leiaute C (plpdf 4.9.6): extraído pelo extrator específico. ';
+}
+
+
+/**
+ * Extrator do leiaute D (SAP): UC titular identificada pelo contexto do
+ * consumidor (nunca pela frase de excedente/compensação), instalação do
+ * quadro-resumo validada por DV10 e endereço do bloco da titular.
+ * Competência/vencimento/valor do quadro-resumo são preenchidos pelas
+ * regras existentes do ramo layoutAtual, antes desta função.
+ */
+function extrairLeiauteD(original, t, resultado) {
+  const linhasOrig = String(original || '').split(/\r?\n/);
+
+  // (1) Instalação do quadro-resumo primeiro: é a âncora (decisão b),
+  // validada por DV10. A UC só é aceita se for coerente com ela quando
+  // ambas são conhecidas no cadastro.
+  const quadroResumoD = t.match(/VALOR COBRADO\s*\(R\$\)\s*:?\s*[\s\S]{0,250}/);
+  if (quadroResumoD) {
+    const tokenD = quadroResumoD[0].match(
+      /\b(\d{8})\s+[A-Z]{2}\d{2}[A-Z]\d{3}\s+\d{2}\/\d{4}\b/
+    );
+    if (tokenD) {
+      const candidatoD = tokenD[1];
+      if (validarInstalacaoDV10(candidatoD)) {
+        resultado.numeroInstalacao = candidatoD;
+      } else {
+        resultado.observacoes +=
+          'Instalação do quadro-resumo rejeitada (DV10 inválido). ';
+      }
+    }
+  }
+
+  // UC titular: candidatas fora dos trechos de excedente/compensação.
+  const textoSemExcedente = t.replace(
+    /RECEBE EXCEDENTE[\s\S]*?SEGUINTES UCS\s*:?/g,
+    ' '
+  );
+  const candidatas = coletarUCsMascaradas(textoSemExcedente);
+
+  // UC que só aparece como "geradora" (e em nenhum outro contexto) não é
+  // titular: a frase de geradora NÃO é evidência positiva de titularidade.
+  const soGeradora = uc => {
+    const escapada = uc.replace(/\./g, '\\.');
+    const reGeradora = new RegExp(
+      'UNIDADE CONSUMIDORA GERADORA\\s*:?\\s*' + escapada
+    );
+    if (!reGeradora.test(t)) return false;
+    const foraDaFrase = t.replace(
+      new RegExp('UNIDADE CONSUMIDORA GERADORA\\s*:?\\s*' + escapada, 'g'),
+      ' '
+    );
+    return coletarUCsMascaradas(foraDaFrase).indexOf(uc) === -1;
+  };
+
+  const linhaEhLogradouro = linha =>
+    /^\s*(?:EST(?:RADA)?|ET|RUA|R\.)\s+/i.test(linha);
+
+  const evidenciaPosicional = uc => {
+    for (let i = 0; i < linhasOrig.length; i++) {
+      if (!linhasOrig[i].includes(uc)) continue;
+      if (linhasOrig[i].trim() === uc) return true;
+      if (i > 0 && linhaEhLogradouro(linhasOrig[i - 1])) return true;
+    }
+    return false;
+  };
+
+  const unidadeInstalacao = unidadePorInstalacao(resultado.numeroInstalacao);
+  const ucDoCadastro = ucPorInstalacao(resultado.numeroInstalacao);
+
+  let titular = '';
+  if (candidatas.length === 1) {
+    titular = candidatas[0];
+  } else if (candidatas.length > 1) {
+    const compativeis = candidatas.filter(
+      uc => unidadeInstalacao !== '' && unidadePorUC(uc) === unidadeInstalacao
+    );
+    const comEvidencia = candidatas.filter(evidenciaPosicional);
+
+    if (compativeis.length === 1) {
+      titular = compativeis[0];
+    } else if (comEvidencia.length === 1) {
+      titular = comEvidencia[0];
+    } else {
+      resultado.observacoes +=
+        'Mais de uma UC titular candidata; identificação principal pendente. ';
+    }
+  }
+
+  // Coerência UC x instalação (âncora = instalação validada): se a UC
+  // documental aponta para outra unidade conhecida, ela é descartada e
+  // vale a UC do cadastro; se só aparece como geradora, não é presumida.
+  if (titular && soGeradora(titular)) {
+    resultado.observacoes +=
+      'UC localizada apenas como geradora; titularidade não presumida. ';
+    titular = '';
+  } else if (
+    titular &&
+    unidadeInstalacao !== '' &&
+    unidadePorUC(titular) !== '' &&
+    unidadePorUC(titular) !== unidadeInstalacao
+  ) {
+    resultado.observacoes +=
+      'UC documental diverge da instalação validada; UC do cadastro adotada. ';
+    titular = '';
+  }
+
+  if (titular) {
+    resultado.uc = titular;
+    resultado.tipoIdentificacao = 'EXTRAÍDA DO DOCUMENTO';
+  } else if (ucDoCadastro) {
+    resultado.uc = ucDoCadastro;
+    resultado.tipoIdentificacao = 'UC DO CADASTRO (INSTALAÇÃO DO DOCUMENTO)';
+  }
+
+  // Endereço da titular: logradouro imediatamente antes da linha da UC
+  // titular (ou primeira ocorrência), sem CEP/localizador/bairro.
+  let idxRua = -1;
+  if (titular) {
+    for (let i = 0; i < linhasOrig.length && idxRua < 0; i++) {
+      if (!linhasOrig[i].includes(titular)) continue;
+      for (let j = i - 1; j >= Math.max(0, i - 3) && idxRua < 0; j--) {
+        if (/^\s*(?:EST(?:RADA)?|ET|RUA|R\.)\s+/i.test(linhasOrig[j])) {
+          idxRua = j;
+        }
+      }
+    }
+  }
+  if (idxRua < 0) {
+    for (let i = 0; i < linhasOrig.length; i++) {
+      if (/^\s*(?:EST(?:RADA)?|ET|RUA|R\.)\s+/i.test(linhasOrig[i])) {
+        idxRua = i;
+        break;
+      }
+    }
+  }
+
+  if (idxRua >= 0) {
+    const linhaRua = linhasOrig[idxRua].trim();
+    const cidadeMatch = linhaRua.match(
+      /([A-ZÀ-Þ][A-Za-zÀ-ÿ ]+-\s*[A-Z]{2})\s*$/
+    );
+    let nucleo = linhaRua.split(/\s+CEP\s*:/i)[0]
+      .replace(/\s*-\s*NO LADO DE NUMEROS PARES PARTINDO \d+/i, '')
+      .trim()
+      .replace(/[-,]\s*$/, '')
+      .trim();
+    if (cidadeMatch && nucleo.includes(cidadeMatch[1])) {
+      nucleo = nucleo.slice(0, nucleo.indexOf(cidadeMatch[1]))
+        .replace(/(\bAP\s*\d+)\s+-.*$/i, '$1')
+        .replace(/[-,]\s*$/, '')
+        .trim();
+    } else if (cidadeMatch) {
+      nucleo = nucleo.replace(/(\bAP\s*\d+)\s+-.*$/i, '$1').trim();
+    }
+    resultado.endereco = (
+      cidadeMatch ? nucleo + ', ' + cidadeMatch[1].trim() : nucleo
+    ).replace(/\s+/g, ' ').trim();
+  }
+
+  // Unidade (decisão b): instalação validada é a âncora; UC conhecida só
+  // vale se não há instalação; endereço é apenas fallback.
+  if (unidadePorInstalacao(resultado.numeroInstalacao)) {
+    resultado.unidade = unidadePorInstalacao(resultado.numeroInstalacao);
+  } else if (unidadePorUC(resultado.uc)) {
+    resultado.unidade = unidadePorUC(resultado.uc);
+  } else if (identificarUnidadePorEndereco(resultado.endereco)) {
+    resultado.unidade = identificarUnidadePorEndereco(resultado.endereco);
+  }
+
+  resultado.observacoes +=
+    'Leiaute D (SAP): extraído pelo extrator específico. ';
+}
+
+
+/**
+ * Complemento específico do leiaute A (Crystal Reports), executado
+ * após o ramo histórico existente (que já extraiu número-base,
+ * competência, vencimento e valor dos marcadores próprios de 2016).
+ * Compõe numeroInstalacao = numeroBase + DV10 calculado; uc permanece
+ * vazia (não é UC moderna mascarada). Sem base segura, DV/instalação
+ * ficam vazios e a pendência é registrada.
+ */
+function extrairLeiauteA(original, resultado) {
+  // Endereço da primeira unidade: primeira linha de logradouro, sem
+  // "NR:", sem localizador "NO LADO..." e sem o bairro após o AP.
+  const linhas = String(original || '').split(/\r?\n/);
+  let idxRua = -1;
+  for (let i = 0; i < linhas.length; i++) {
+    if (/^\s*(?:EST(?:RADA)?|RUA)\s+/i.test(linhas[i])) {
+      idxRua = i;
+      break;
+    }
+  }
+
+  if (idxRua >= 0) {
+    let linha = linhas[idxRua].trim();
+    const cidadeMatch = linha.match(
+      /(MARIANA PIMENTEL|PORTO ALEGRE)\s*$/i
+    );
+
+    linha = linha
+      .replace(/\bNR\s*:\s*/i, ' ')
+      .replace(/\bAP\s*:\s*/i, 'AP ')
+      .replace(/\s*-\s*NO LADO DE NUMEROS PARES PARTINDO \d+/i, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (cidadeMatch) {
+      let nucleo = linha.slice(0, linha.toUpperCase().indexOf(cidadeMatch[1].toUpperCase()))
+        .replace(/(\bAP\s*\d+)\s*-.*$/i, '$1')
+        .replace(/[-,]\s*$/, '')
+        .trim();
+      resultado.endereco = (nucleo + ', ' + cidadeMatch[1].trim())
+        .replace(/\s+/g, ' ')
+        .trim();
+    } else {
+      resultado.endereco = linha;
+    }
+  }
+
+  if (!resultado.numeroBase) {
+    // Estado consistente (ver item 12 da análise): sem base segura, a UC
+    // mascarada encontrada no corpo NÃO é presumida titular no leiaute A.
+    resultado.uc = '';
+    resultado.observacoes +=
+      'Leiaute A (Crystal Reports): número-base não determinado; ' +
+      'DV10/instalação pendentes. ';
+    return;
+  }
+
+  resultado.dv10 = calcularDV10(resultado.numeroBase);
+  resultado.numeroInstalacao = resultado.numeroBase + resultado.dv10;
+  resultado.uc = '';
+  resultado.tipoIdentificacao = 'IDENTIFICAÇÃO ANTIGA (BASE+DV10)';
+
+  resultado.observacoes = resultado.observacoes.replace(
+    'Layout antigo; código de débito não equivale automaticamente à UC. ',
+    'Leiaute A (Crystal Reports): identificação histórica base+DV10; ' +
+    'numeroInstalacao não é UC moderna. '
+  );
+
+  // Unidade apenas por evidência deste documento: base conhecida ou
+  // endereço extraído (nunca por menção a UC de outra unidade).
+  if (unidadePorNumeroBase(resultado.numeroBase)) {
+    resultado.unidade = unidadePorNumeroBase(resultado.numeroBase);
+  } else if (identificarUnidadePorEndereco(resultado.endereco)) {
+    resultado.unidade = identificarUnidadePorEndereco(resultado.endereco);
+  } else {
+    resultado.unidade = 'NÃO IDENTIFICADA';
+  }
+
+  // Decisão (a): em A/B/C a UC pode vir do cadastro quando a instalação
+  // composta (base+DV10) é conhecida. O tipo preserva a proveniência
+  // histórica; o status final continua exigindo UC documental.
+  const ucCadastro = ucPorInstalacao(resultado.numeroInstalacao);
+  if (ucCadastro) {
+    resultado.uc = ucCadastro;
+    resultado.tipoIdentificacao =
+      'IDENTIFICAÇÃO ANTIGA (BASE+DV10) + UC DO CADASTRO';
+  }
+}
+
+
 function extrairDadosPDFHistorico(texto, nomeArquivo, assunto) {
   const original = String(texto || '');
   const t = normalizarTextoHistorico(original);
@@ -683,38 +1325,47 @@ function extrairDadosPDFHistorico(texto, nomeArquivo, assunto) {
     tipoIdentificacao: 'NÃO IDENTIFICADA',
     numeroBase: '',
     dv10: '',
+    numeroInstalacao: '',
     endereco: '',
     competencia: '',
     vencimento: '',
     valor: '',
     unidade: 'NÃO IDENTIFICADA',
     status: 'PENDENTE',
+    versaoLayout: '',
     observacoes: ''
   };
+
+  resultado.versaoLayout = identificarVersaoLayout(t);
 
   // --------------------------------------------------
   // 1. Classificação da unidade
   // --------------------------------------------------
 
-  resultado.unidade = classificarUnidadeHistorica(
-    original,
-    nomeArquivo,
-    assunto
-  );
+  // Classificação/UC globais só no leiaute A (complementados depois por
+  // extrairLeiauteA). Em B/C/D vêm dos extratores específicos e, no
+  // DESCONHECIDO, nenhuma regra global pode classificar/extrair.
+  if (resultado.versaoLayout === 'A') {
+    resultado.unidade = classificarUnidadeHistorica(
+      original,
+      nomeArquivo,
+      assunto
+    );
 
-  // --------------------------------------------------
-  // 2. UC moderna
-  // --------------------------------------------------
+    // --------------------------------------------------
+    // 2. UC moderna
+    // --------------------------------------------------
 
-  const regexUC = /\b\d{1,3}(?:\.\d{3}){2,3}-\d{2}\b/g;
-  const ucs = [...new Set(t.match(regexUC) || [])];
+    // coletarUCsMascaradas já rejeita CPF completo e canonicaliza a UC.
+    const ucs = coletarUCsMascaradas(t);
 
-  if (ucs.length === 1) {
-    resultado.uc = ucs[0];
-    resultado.tipoIdentificacao = 'EXTRAÍDA DO DOCUMENTO';
-  } else if (ucs.length > 1) {
-    resultado.observacoes +=
-      'Mais de uma UC encontrada; identificação principal pendente. ';
+    if (ucs.length === 1) {
+      resultado.uc = ucs[0];
+      resultado.tipoIdentificacao = 'EXTRAÍDA DO DOCUMENTO';
+    } else if (ucs.length > 1) {
+      resultado.observacoes +=
+        'Mais de uma UC encontrada; identificação principal pendente. ';
+    }
   }
 
   // --------------------------------------------------
@@ -722,6 +1373,7 @@ function extrairDadosPDFHistorico(texto, nomeArquivo, assunto) {
   // --------------------------------------------------
 
   const layoutAtual =
+    resultado.versaoLayout === 'D' &&
     /VALOR COBRADO\s*\(R\$\)/.test(t) &&
     /UNIDADE DE LEITURA/.test(t);
 
@@ -774,7 +1426,13 @@ function extrairDadosPDFHistorico(texto, nomeArquivo, assunto) {
   // 4. Layout antigo
   // --------------------------------------------------
 
-  if (!layoutAtual) {
+  if (resultado.versaoLayout === 'B') {
+    extrairLeiauteB(original, t, resultado);
+  } else if (resultado.versaoLayout === 'C') {
+    extrairLeiauteC(original, t, resultado);
+  } else if (resultado.versaoLayout === 'D') {
+    extrairLeiauteD(original, t, resultado);
+  } else if (resultado.versaoLayout === 'A') {
     // Competência: preferir "Fatura do Mês".
     const compAntiga = t.match(
       /FATURA DO MES DE\s+([A-Z]{3,9})\s+DE\s+(20\d{2})/
@@ -854,33 +1512,68 @@ function extrairDadosPDFHistorico(texto, nomeArquivo, assunto) {
       }
     }
 
-    // Código de débito: manter separado da UC.
-    const debito = t.match(
-      /CODIGO DEBITO EM CONTA CORRENTE\s+(\d{7})\s+\d/
-    );
+    // Número-base (código de débito): manter separado da UC. A ordem das
+    // linhas nas faturas reais do leiaute A coloca o número logo após
+    // "Número da Instalação" e o rótulo "Código débito..." dezenas de
+    // linhas depois; por isso há âncoras além da adjacência ao rótulo.
+    // O DV impresso, quando legível, é conferido.
+    const ancorasBase = [
+      /CODIGO DEBITO EM CONTA CORRENTE\s+(\d{7})(\s+\d)?/,
+      /NUMERO DA INSTALACAO[\s\S]{0,250}?\b(\d{7})\s+(\d)\b/,
+      /FATURA DO MES DE\s+[A-Z]{3,9}\s+DE\s+20\d{2}\s+(\d{7})\b/
+    ];
 
-    if (debito) {
-      resultado.numeroBase = debito[1];
+    for (const ancora of ancorasBase) {
+      const m = t.match(ancora);
+      if (!m) continue;
+      const base = m[1];
+      const dvImpresso = m[2] ? m[2].replace(/\D/g, '') : '';
+      if (dvImpresso && calcularDV10(base) !== dvImpresso) {
+        resultado.observacoes +=
+          'Número-base rejeitado (DV impresso não confere). ';
+        continue;
+      }
+      resultado.numeroBase = base;
       resultado.tipoIdentificacao =
         'CÓDIGO DE DÉBITO HISTÓRICO';
+      break;
     }
 
     resultado.observacoes +=
       'Layout antigo; código de débito não equivale automaticamente à UC. ';
   }
 
+  if (resultado.versaoLayout === 'DESCONHECIDO') {
+    resultado.observacoes +=
+      'Leiaute não reconhecido: nenhuma extração realizada. ';
+  }
+
+  if (resultado.versaoLayout === 'A') {
+    extrairLeiauteA(original, resultado);
+  }
+
   // --------------------------------------------------
   // 5. Endereço: preservar o texto encontrado
   // --------------------------------------------------
 
-  const endereco = original.match(
-    /((?:EST(?:RADA)?|RUA)\s+[^\\n]{5,180})/i
-  );
+  // (Removido em 31/08/2026: o fallback global era inalcançável, pois a
+  // condição exigia versaoLayout diferente de A/B/C/D/DESCONHECIDO.)
+  // Nos leiautes B/C/D/A o endereço já foi extraído por extrator específico;
+  // no DESCONHECIDO nenhuma extração global é permitida.
+  if (resultado.versaoLayout !== 'B' &&
+      resultado.versaoLayout !== 'C' &&
+      resultado.versaoLayout !== 'D' &&
+      resultado.versaoLayout !== 'A' &&
+      resultado.versaoLayout !== 'DESCONHECIDO') {
+    const endereco = original.match(
+      /((?:EST(?:RADA)?|RUA)\s+[^\\n]{5,180})/i
+    );
 
-  if (endereco) {
-    resultado.endereco = endereco[1]
-      .replace(/\s+/g, ' ')
-      .trim();
+    if (endereco) {
+      resultado.endereco = endereco[1]
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
   }
 
   // --------------------------------------------------
@@ -896,7 +1589,12 @@ function extrairDadosPDFHistorico(texto, nomeArquivo, assunto) {
   const camposCompletos =
     camposEssenciais.every(v => v !== '');
 
-  if (resultado.uc && camposCompletos) {
+  // "IDENTIFICADA" exige UC extraída do documento; UC vinda do cadastro
+  // (A/B/C) nunca eleva o status sozinha.
+  const ucDocumental =
+    resultado.tipoIdentificacao === 'EXTRAÍDA DO DOCUMENTO';
+
+  if (ucDocumental && resultado.uc && camposCompletos) {
     resultado.status = 'IDENTIFICADA';
   } else if (resultado.unidade !== 'NÃO IDENTIFICADA' &&
              camposCompletos) {
@@ -965,34 +1663,92 @@ function processarInventarioHistorico() {
     aba.getRange(1, 15).setValue('Unidade');
   }
 
+  // Coluna P (numeroInstalacao): ver aplicarCabecalhoP().
+  if (!aplicarCabecalhoP(aba)) {
+    return;
+  }
+
+  // Coluna Q (versaoLayout): auditoria de qual regra produziu cada linha.
+  if (!aplicarCabecalhoQ(aba)) {
+    return;
+  }
+
   const ultimaLinha = aba.getLastRow();
   const hashesExistentes = new Set();
+  // Linhas pendentes por hash: hash -> linha da planilha (2-based).
+  // Uma linha PENDENTE/DESCONHECIDO é REPROCESSADA e atualizada no lugar
+  // (sem apagar nada na mão); uma linha já identificada continua sendo
+  // apenas deduplicada por hash, sem tocar nela.
+  const pendentesPorHash = {};
+  // Chave lógica (Unidade|Competência|Valor): impede que a mesma fatura
+  // reenviada/reconvertida gere uma segunda linha com UC divergente.
+  const chavesExistentes = new Set();
 
   if (ultimaLinha > 1) {
-    const valores = aba
+    const colunasHash = aba
       .getRange(2, 1, ultimaLinha - 1, 1)
       .getValues();
+    const colunasLogicas = aba
+      .getRange(2, 10, ultimaLinha - 1, 6)
+      .getValues();
+    const colunasStatus = aba
+      .getRange(2, 13, ultimaLinha - 1, 1)
+      .getValues();
+    const colunasLayout = aba
+      .getRange(2, 17, ultimaLinha - 1, 1)
+      .getValues();
 
-    valores.forEach(linha => {
-      if (linha[0]) hashesExistentes.add(linha[0]);
+    colunasHash.forEach((linha, i) => {
+      const hash = linha[0];
+      if (!hash) return;
+      hashesExistentes.add(hash);
+      const status = String(colunasStatus[i][0] || '');
+      const layout = String(colunasLayout[i][0] || '');
+      if (ehLinhaPendente(status, layout)) {
+        pendentesPorHash[hash] = i + 2;
+      }
+    });
+
+    colunasLogicas.forEach(linha => {
+      const chave = chaveLogicaFatura(linha[5], linha[0], linha[2]);
+      if (chave) chavesExistentes.add(chave);
     });
   }
 
-  const threads = GmailApp.search(
-    HIST_CONFIG.CONSULTA,
-    0,
-    500
-  );
-
   let processados = 0;
+  let atualizados = 0;
   let duplicados = 0;
+  let duplicadosLogicos = 0;
   let erros = 0;
+  let inicioPagina = 0;
+  let totalConversas = 0;
 
   const novasLinhas = [];
+  const atualizacoes = []; // {linha, valores[17]}
 
-  Logger.log('Conversas encontradas: ' + threads.length);
+  // Paginação real: sem o teto de 500 conversas da primeira versão, que
+  // deixava as threads mais antigas fora do inventário.
+  let fimDePaginas = false;
+  while (!fimDePaginas && processados < HIST_CONFIG.LIMITE_POR_EXECUCAO) {
+    const threads = GmailApp.search(
+      HIST_CONFIG.CONSULTA,
+      inicioPagina,
+      HIST_CONFIG.TAMANHO_PAGINA
+    );
 
-  for (const thread of threads) {
+    if (threads.length === 0) {
+      fimDePaginas = true;
+      break;
+    }
+
+    totalConversas += threads.length;
+    inicioPagina += threads.length;
+
+    if (threads.length < HIST_CONFIG.TAMANHO_PAGINA) {
+      fimDePaginas = true;
+    }
+
+    for (const thread of threads) {
     for (const mensagem of thread.getMessages()) {
       const anexos = mensagem.getAttachments({
         includeInlineImages: false,
@@ -1016,7 +1772,12 @@ function processarInventarioHistorico() {
 
         const hash = Utilities.base64Encode(hashBytes);
 
-        if (hashesExistentes.has(hash)) {
+        // Linha já existente e identificada: duplicado, não toca.
+        // Linha pendente/DESCONHECIDO com o mesmo hash: reprocessa e
+        // atualiza no lugar (é o que corrige, sem apagar nada na mão,
+        // faturas que ficaram DESCONHECIDO por layout não reconhecido).
+        const linhaPendente = pendentesPorHash[hash] || 0;
+        if (hashesExistentes.has(hash) && !linhaPendente) {
           duplicados++;
           continue;
         }
@@ -1036,7 +1797,20 @@ function processarInventarioHistorico() {
             mensagem.getSubject() || ''
           );
 
-          novasLinhas.push([
+          // Deduplicação lógica (unidade|competência|valor): a mesma
+          // fatura reenviada/reconvertida não gera segunda linha.
+          // (Uma reatualização de linha pendente não cai aqui: a própria
+          // linha dela ainda não está em chavesExistentes.)
+          const chaveLogica = chaveLogicaFatura(
+            dados.unidade, dados.competencia, dados.valor
+          );
+          if (!linhaPendente && chaveLogica && chavesExistentes.has(chaveLogica)) {
+            duplicadosLogicos++;
+            hashesExistentes.add(hash);
+            continue;
+          }
+
+          const linhaValores = [
             hash,
             mensagem.getDate(),
             nome,
@@ -1051,15 +1825,28 @@ function processarInventarioHistorico() {
             dados.valor === '' ? '' : dados.valor,
             dados.status || 'PENDENTE',
             dados.observacoes || '',
-            dados.unidade || 'NÃO IDENTIFICADA'
-          ]);
+            dados.unidade || 'NÃO IDENTIFICADA',
+            dados.numeroInstalacao || '',
+            dados.versaoLayout || ''
+          ];
+
+          if (linhaPendente) {
+            // Atualiza a linha pendente no lugar (sem apagar nada na mão).
+            atualizacoes.push({ linha: linhaPendente, valores: linhaValores });
+          } else {
+            novasLinhas.push(linhaValores);
+          }
 
           hashesExistentes.add(hash);
+          if (chaveLogica) chavesExistentes.add(chaveLogica);
+          if (linhaPendente) atualizados++;
           processados++;
 
           Logger.log(
             'Resultado: ' + (dados.unidade || 'NÃO IDENTIFICADA') +
             ' | UC: ' + (dados.uc || 'NÃO IDENTIFICADA') +
+            ' | Instalação: ' + (dados.numeroInstalacao || '-') +
+            ' | Layout: ' + (dados.versaoLayout || '-') +
             ' | Competência: ' + (dados.competencia || '-') +
             ' | Status: ' + (dados.status || 'PENDENTE')
           );
@@ -1081,20 +1868,31 @@ function processarInventarioHistorico() {
     if (processados >= HIST_CONFIG.LIMITE_POR_EXECUCAO) {
       break;
     }
-  }
+    } // for (const thread of threads)
+  } // while (paginação)
 
   if (novasLinhas.length) {
     aba.getRange(
       aba.getLastRow() + 1,
       1,
       novasLinhas.length,
-      15
+      17
     ).setValues(novasLinhas);
   }
 
+  // Atualiza, no lugar, todas as linhas pendentes reprocessadas nesta
+  // execução (hashes já conhecidos: é a correção sem apagar nada na mão).
+  for (const atualizacao of atualizacoes) {
+    aba.getRange(atualizacao.linha, 1, 1, 17)
+      .setValues([atualizacao.valores]);
+  }
+
   Logger.log('--------------------------------');
+  Logger.log('Conversas examinadas: ' + totalConversas);
   Logger.log('PDFs processados nesta execução: ' + processados);
-  Logger.log('Duplicados ignorados: ' + duplicados);
+  Logger.log('Linhas pendentes atualizadas: ' + atualizados);
+  Logger.log('Duplicados por hash ignorados: ' + duplicados);
+  Logger.log('Duplicados lógicos ignorados: ' + duplicadosLogicos);
   Logger.log('Erros: ' + erros);
   Logger.log('Total registrado: ' + (aba.getLastRow() - 1));
   Logger.log('Planilha: ' + planilha.getUrl());
@@ -1104,4 +1902,28 @@ function processarInventarioHistorico() {
   } else {
     Logger.log('Execute novamente para processar o próximo lote.');
   }
+}
+
+// Uma linha é "pendente" quando deve ser reprocessada na próxima execução
+// em vez de apenas deduplicada por hash: status PENDENTE (incl. o legado
+// "PENDENTE") ou layout DESCONHECIDO. Linhas já identificadas nunca são
+// tocadas. Função pura (testável localmente, sem Sheets).
+function ehLinhaPendente(status, layout) {
+  const s = String(status || '').toUpperCase();
+  const l = String(layout || '').toUpperCase();
+  return s.indexOf('PENDENTE') !== -1 || l === 'DESCONHECIDO';
+}
+
+// Chave lógica de deduplicação: unidade|competência|valor (valor com 2
+// casas). Retorna '' quando algum componente essencial está ausente
+// (nesse caso a deduplicação lógica não se aplica).
+function chaveLogicaFatura(unidade, competencia, valor) {
+  const u = String(unidade || '').trim();
+  const c = String(competencia || '').trim();
+  if (!u || u === 'NÃO IDENTIFICADA' || !c || valor === '' || valor == null) {
+    return '';
+  }
+  const v = Number(valor);
+  if (!Number.isFinite(v)) return '';
+  return u + '|' + c + '|' + v.toFixed(2);
 }

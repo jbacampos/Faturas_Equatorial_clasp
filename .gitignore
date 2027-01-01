@@ -16,6 +16,7 @@ token*.json
 node_modules/
 dist/
 build/
+PDFs/
 *.log
 *.tmp
 *.bak
@@ -29,3 +30,6 @@ desktop.ini
 .idea/
 *.swp
 *.swo
+
+# Fixtures OCR das faturas (dados pessoais, fornecer localmente — ver tests/fixtures/README.md)
+tests/fixtures/*.txt
