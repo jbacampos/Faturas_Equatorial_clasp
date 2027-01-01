@@ -68,6 +68,9 @@ test('carrega as funções do parser a partir de Código.js', () => {
     'validarInstalacaoDV10',
     'chaveLogicaFatura',
     'ehLinhaPendente',
+    'coletarCandidatasInstalacao',
+    'encontrarInstalacaoTitular',
+    'encontrarInstalacaoAposRotulo',
     'identificarUnidadePorEndereco',
     'decidirCabecalhoP',
     'aplicarCabecalhoP',
@@ -716,9 +719,33 @@ test('helpers de UC: canonicalização, CPF e validação DV10', () => {
   assert.strictEqual(parser.ehLinhaPendente('PENDENTE - REVISAR', 'DESCONHECIDO'), true);
   assert.strictEqual(parser.ehLinhaPendente('PENDENTE', ''), true);
   assert.strictEqual(parser.ehLinhaPendente('IDENTIFICADA', 'DESCONHECIDO'), true);
-  assert.strictEqual(parser.ehLinhaPendente('IDENTIFICADA', 'C'), false);
-  assert.strictEqual(parser.ehLinhaPendente('IDENTIFICADA POR UNIDADE', 'D'), false);
+  // Sem os argumentos novos (inst/uc), B/C/D sem instalação são pendentes
+  // por precaução — a versão antiga de 2 argumentos marcava tudo como não
+  // pendente, que é o comportamento que queremos corrigir.
+  assert.strictEqual(parser.ehLinhaPendente('IDENTIFICADA', 'C'), true);
+  assert.strictEqual(parser.ehLinhaPendente('IDENTIFICADA POR UNIDADE', 'D'), true);
   assert.strictEqual(parser.ehLinhaPendente('', ''), false);
+
+  // B/C/D sem instalação/UC são pendentes (ex.: C de 2024 só com endereço);
+  // com instalação+UC, nunca são tocadas.
+  assert.strictEqual(
+    parser.ehLinhaPendente('IDENTIFICADA POR UNIDADE', 'C', '', ''),
+    true
+  );
+  assert.strictEqual(
+    parser.ehLinhaPendente('IDENTIFICADA POR UNIDADE', 'C', '25213679', ''),
+    true
+  );
+  assert.strictEqual(
+    parser.ehLinhaPendente('IDENTIFICADA POR UNIDADE', 'C', '', '306.541.010-20'),
+    true
+  );
+  assert.strictEqual(
+    parser.ehLinhaPendente(
+      'IDENTIFICADA POR UNIDADE', 'C', '25213679', '306.541.010-20'
+    ),
+    false
+  );
 });
 
 test('regressão: CPF completo não é UC (layout D)', () => {
@@ -737,6 +764,62 @@ test('regressão: CPF completo não é UC (layout D)', () => {
     'UC DO CADASTRO (INSTALAÇÃO DO DOCUMENTO)'
   );
   assert.strictEqual(r.unidade, 'Sítio');
+});
+
+test('regressão: leiaute B de 2022 com rótulos intercalados pelo OCR', () => {
+  // 01-202243253611133.pdf: na camada de texto é B clássico (plpdf 2.3.1).
+  // No OCR do Google as colunas do talão podem vir intercaladas
+  // (UC:/MES/ANO/VENCIMENTO antes dos valores) e o rótulo VALOR A PAGAR
+  // pode não aparecer contíguo. O layout deve ser reconhecido por
+  // presença de marcadores e o trio extraído da janela após "UC:".
+  const texto =
+    'Nota Fiscal- Série U - 155814884 FAT: 01-202243253611133-40 ' +
+    'JOAO BATISTA DE ABREU CAMPOS RUA GEN COUTO DE MAGALHAES, 1155, AP 00903 ' +
+    'BAIRRO: SAO JOAO / HIGIENOPOLIS PORTO ALEGRE - RS CPF: 44912625000 24961591 ' +
+    'FATURA DO MES 02/2022 ARRECADADA POR DEBITO AUTOMATICO ' +
+    'UC: MES/ANO VENCIMENTO VALOR A PAGAR 24961591 03/2022 06/04/2022 361,38';
+  const r = parser.extrairDadosPDFHistorico(texto, '01-202243253611133.pdf', '');
+  assert.strictEqual(r.versaoLayout, 'B');
+  assert.strictEqual(r.numeroInstalacao, '24961591');
+  assert.strictEqual(r.uc, '305.778.010-95');
+  assert.strictEqual(r.competencia, '03/2022');
+  assert.strictEqual(r.vencimento, '06/04/2022');
+  assert.strictEqual(r.unidade, 'Baviera 903');
+});
+
+test('regressão: C de 2024 sem bloco DANFE com blocos reordenados pelo OCR', () => {
+  // 01-202445214690415.pdf: a instalação titular (70545421) aparece num
+  // bloco; a geradora é a 70545421 do Sítio (aqui a titular É o Sítio).
+  // Para a Baviera 904 o caso é simétrico: titular 25213679 no cabeçalho,
+  // geradora 70545421 no corpo — a geradora não pode vencer.
+  const texto904 =
+    'RUA GEN COUTO DE MAGALHAES, 1155 - AP 00904 SAO JOAO / HIGIENOPOLIS ' +
+    'PORTO ALEGRE - RS - CEP 90540-131 RESIDENCIAL / RESIDENCIAL TRIFASICO ' +
+    '12/2024 09/01/2025 R$91,98 NOTA FISCAL NO. 51753003 CHAVE DE ACESSO 4324 ' +
+    '127-127 117 133 TIPO DE TARIFA: B1_CONVENC 25213679 7054542 ' +
+    'JOAO BATISTA DE ABREU CAMPOS CPF - ***1262500*-** ' +
+    'UC GERADORA(S): UC 70545421 DEMONSTRATIVOS DE SALDOS';
+  const r904 = parser.extrairDadosPDFHistorico(
+    texto904, '01-202445406852781.pdf', ''
+  );
+  assert.strictEqual(r904.versaoLayout, 'C');
+  assert.strictEqual(r904.numeroInstalacao, '25213679');
+  assert.strictEqual(r904.uc, '306.541.010-20');
+  assert.strictEqual(r904.unidade, 'Baviera 904');
+
+  const textoSitio =
+    'EST TERRA DURA, 26394 - NO LADO DE NUMEROS PARES PARTINDO 1300 ' +
+    'MARIANA PIMENTEL - RS - CEP 92900-000 RESIDENCIAL / RESIDENCIAL MONOFASICO ' +
+    '10/2024 22/10/2024 R$62,57 NOTA FISCAL NO. 46975339 CHAVE DE ACESSO 4324 ' +
+    '220-220 202 231 TIPO DE TARIFA: B1_CONVENC 70545421 7054542 ' +
+    'JOAO BATISTA DE ABREU CAMPOS CPF - ***1262500*-**';
+  const rSitio = parser.extrairDadosPDFHistorico(
+    textoSitio, '01-202445214690415.pdf', ''
+  );
+  assert.strictEqual(rSitio.versaoLayout, 'C');
+  assert.strictEqual(rSitio.numeroInstalacao, '70545421');
+  assert.strictEqual(rSitio.uc, '1.781.447.010-31');
+  assert.strictEqual(rSitio.unidade, 'Sítio');
 });
 
 test('regressão: UC localizada apenas como geradora não é titular (layout D)', () => {

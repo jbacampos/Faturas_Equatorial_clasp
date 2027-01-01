@@ -639,6 +639,22 @@ function identificarVersaoLayout(textoNormalizado) {
   const unidadeLeitura = /UNIDADE DE LEITURA/.test(t);
   const uc8digitos = /\bUC\s*:\s*\d{8}\b/.test(t);
 
+  // Leiaute B (talão): o OCR pode intercalar rótulos/valores das colunas
+  // ("UC: MES/ANO VENCIMENTO 24961591 03/2022 06/04/2022 ..."), então os
+  // marcadores são testados por presença (com janelas), não por adjacência.
+  // Sinais do talão que NÃO estão no C: MES/ANO, VALOR A PAGAR, e a tríade
+  // UC + três datas seguidas. O C tem NOTA FISCAL+CHAVE DE ACESSO e/ou
+  // VALOR COBRADO; o B, não.
+  const temMesAno = /MES\/ANO/.test(t);
+  const temValorAPagar = /VALOR A PAGAR/.test(t);
+  const temBlocoTalao =
+    /UC\s*:?[\s\S]{0,40}?\d{8}[\s\S]{0,140}?\d{2}\/\d{4}[\s\S]{0,60}?\d{2}\/\d{2}\/\d{4}/.test(t);
+  const ehTalaoB =
+    temMesAno &&
+    temValorAPagar &&
+    !unidadeLeitura &&
+    (uc8digitos || temBlocoTalao);
+
   // Leiaute C sem o bloco DANFE (overlay "Nome do cliente: ... UC : ..."):
   // algumas faturas C de 2024 saíram sem esse bloco (ex.:
   // 01-202445406852781.pdf, 01-202445214690415.pdf). O corpo é o mesmo do
@@ -646,22 +662,26 @@ function identificarVersaoLayout(textoNormalizado) {
   // ("127-127 117 133 <instalação>") e competência/vencimento/valor vêm da
   // linha "mm/aaaa dd/mm/aaaa R$valor" logo após o endereço. O marcador
   // isolado (tensão + 8 dígitos) é o que distingue esse caso do B/talão.
+  // Marcador estrutural do corpo DANFE (C), independente do bloco
+  // sobreposto: "NOTA FISCAL ... CHAVE DE ACESSO". É a assinatura que
+  // aparece em todos os PDFs C reais (inclusive os de 2024 sem o bloco),
+  // mas não no B (talão) nem no A (Crystal).
+  const ehCorpoNF =
+    /\bNOTA FISCAL\b/.test(t) && /\bCHAVE DE ACESSO\b/.test(t);
   const instalacaoIsolada =
-    /\b\d{3}-\d{3}\s+\d{3}\s+\d{3}\s+TIPO DE TARIFA:[A-Z_0-9 ]*?\s+\d{8}\b/.test(t);
+    /\b\d{3}-?\d{3}\s+\d{3}\s+\d{3}\s+TIPO DE TARIFA:[A-Z_0-9 ]*?\s+\d{8}\b/.test(t);
   const linhaResumoC =
     /\b(?:0[1-9]|1[0-2])\/20\d{2}\s+\d{2}\/\d{2}\/\d{4}\s+R\$\s*[\d.]+,\d{2}/.test(t);
   const ehCSemBloco =
     !valorCobrado &&
     !unidadeLeitura &&
-    instalacaoIsolada &&
+    !ehTalaoB &&
+    (instalacaoIsolada || ehCorpoNF) &&
     linhaResumoC;
 
   const ehD = valorCobrado && unidadeLeitura;
   const ehC = uc8digitos && valorCobrado && !unidadeLeitura;
-  const ehB = uc8digitos &&
-    /MES\/ANO\s+(?:0[1-9]|1[0-2])\/20\d{2}/.test(t) &&
-    /VENCIMENTO/.test(t) &&
-    /VALOR A PAGAR/.test(t);
+  const ehB = ehTalaoB && !(ehCorpoNF && valorCobrado);
   const ehA = /FATURA DO MES DE\s+[A-Z]{3,9}\s+DE\s+20\d{2}/.test(t) &&
     /CODIGO DEBITO EM CONTA CORRENTE/.test(t);
 
@@ -783,6 +803,115 @@ function validarInstalacaoDV10(instalacao) {
   return calcularDV10(numero.slice(0, 7)) === numero.charAt(7);
 }
 
+// ---------------------------------------------------------------------------
+// Localização tolerante da instalação titular (8 dígitos + DV10).
+//
+// O OCR do Google ordena os blocos por leitura visual (colunas), então os
+// rótulos e valores de um talão/cabeçalho podem vir intercalados
+// ("UC: MES/ANO VENCIMENTO 24961591 03/2022 ...") em vez de adjacentes
+// como na camada de texto do PDF. Por isso a busca usa candidatos com
+// DV10 válido + pontuação de contexto, em vez de uma única string longa.
+// ---------------------------------------------------------------------------
+
+// Todos os tokens de 8 dígitos (contíguos ou em grupos com espaço) de um
+// texto já normalizado que satisfazem o DV10.
+function coletarCandidatasInstalacao(textoNormalizado) {
+  const texto = String(textoNormalizado || '');
+  const re = /\b\d{8}\b|\b\d{4}\s\d{4}\b|\b\d{2}\s\d{3}\s\d{3}\b|\b\d{5}\s\d{3}\b|\b\d{3}\s\d{5}\b/g;
+  const candidatas = [];
+  let m;
+  while ((m = re.exec(texto)) !== null) {
+    const digitos = m[0].replace(/\D/g, '');
+    if (digitos.length !== 8 || !validarInstalacaoDV10(digitos)) continue;
+    candidatas.push({ digitos: digitos, indice: m.index, trecho: m[0] });
+  }
+  return candidatas;
+}
+
+// Pontuação de contexto de uma candidata (-999 = exclusão: geradora de
+// outra unidade, medidor, nº de NF, sequência da chave de acesso/barcode).
+function pontuarCandidatoInstalacao(t, candidato) {
+  const texto = String(t || '');
+  const antes = texto.slice(Math.max(0, candidato.indice - 160), candidato.indice);
+  const depois = texto.slice(
+    candidato.indice + candidato.trecho.length,
+    candidato.indice + candidato.trecho.length + 180
+  );
+
+  const ultimosGerador = antes.slice(antes.lastIndexOf('GERADOR'));
+  if (
+    antes.slice(-90).indexOf('GERADOR') !== -1 &&
+    ultimosGerador.indexOf('CPF') === -1 &&
+    !/\b(?:RUA|EST|ET)\b/.test(ultimosGerador)
+  ) {
+    return -999; // menção à UC geradora: não é a titular
+  }
+  if (/MEDIDOR\s*:?\s*$/.test(antes.slice(-45))) return -999;
+  if (/NOTA FISCAL[^.]{0,45}$/.test(antes.slice(-70))) return -999;
+
+  let pontos = 0;
+  if (CADASTRO_INSTALACOES[candidato.digitos]) pontos += 60;
+  if (/\bUC\s*:?\s*$/.test(antes.slice(-30))) {
+    pontos += 50;
+  } else if (/\bUC\b/.test(antes.slice(-90))) {
+    pontos += 20;
+  }
+  if (/TIPO DE TARIFA:[A-Z_0-9 ]{0,50}$/.test(antes.slice(-100))) pontos += 35;
+
+  const idxCpf = depois.indexOf(' CPF');
+  if (idxCpf >= 0 && idxCpf <= 170) pontos += 25;
+
+  const idxPrimeiroCpf = texto.indexOf(' CPF');
+  if (idxPrimeiroCpf > 0 && candidato.indice < idxPrimeiroCpf) pontos += 10;
+
+  if (candidato.indice < 600) pontos += 10;
+  if (/\b\d{4}(?:\s\d{4})+\s*$/.test(antes.slice(-40))) pontos -= 60;
+  if (/DANFE/.test(antes.slice(-120))) pontos -= 40;
+
+  return pontos;
+}
+
+// Melhor candidata à instalação titular, se atingir a pontuação mínima.
+function encontrarInstalacaoTitular(t, minimoPontos) {
+  const texto = String(t || '');
+  let melhor = null;
+  let melhorPontos = -999;
+
+  for (const candidata of coletarCandidatasInstalacao(texto)) {
+    const pontos = pontuarCandidatoInstalacao(texto, candidata);
+    if (pontos > melhorPontos) {
+      melhorPontos = pontos;
+      melhor = candidata;
+    }
+  }
+
+  return melhor && melhorPontos >= (minimoPontos || 50) ? melhor.digitos : '';
+}
+
+// Primeira instalação válida numa janela após um rótulo (ex.: "UC:" do
+// talão, cujos valores podem vir intercalados com outros rótulos).
+function encontrarInstalacaoAposRotulo(t, rotuloRe, janela) {
+  const texto = String(t || '');
+  const re = new RegExp(rotuloRe.source, 'g');
+  let m;
+  while ((m = re.exec(texto)) !== null) {
+    const inicio = m.index + m[0].length;
+    const trecho = texto.slice(inicio, inicio + (janela || 260));
+    for (const candidata of coletarCandidatasInstalacao(trecho)) {
+      const global = {
+        digitos: candidata.digitos,
+        indice: inicio + candidata.indice,
+        trecho: candidata.trecho
+      };
+      if (pontuarCandidatoInstalacao(texto, global) > -100) {
+        return candidata.digitos;
+      }
+    }
+    if (m[0].length === 0) re.lastIndex++;
+  }
+  return '';
+}
+
 // Fallback comum por endereço já extraído (regra compartilhada pelos
 // extratores; a extração do endereço em si continua específica por leiaute).
 function identificarUnidadePorEndereco(endereco) {
@@ -867,7 +996,13 @@ function converterValorHistorico(valor) {
  * objeto resultado; uc/numeroBase/dv10 permanecem vazios neste leiaute.
  */
 function extrairLeiauteB(original, t, resultado) {
-  const instalacao = t.match(/\bUC\s*:\s*(\d{8})\b/);
+  // Instalação: adjacente a "UC:" OU primeira válida numa janela após o
+  // rótulo (OCR intercala rótulos/valores das colunas do talão).
+  let instalacao = t.match(/\bUC\s*:\s*(\d{8})\b/);
+  if (!instalacao || !validarInstalacaoDV10(instalacao[1])) {
+    const pelaJanela = encontrarInstalacaoAposRotulo(t, /\bUC\s*:?/, 320);
+    if (pelaJanela) instalacao = [pelaJanela, pelaJanela];
+  }
   if (instalacao) {
     if (validarInstalacaoDV10(instalacao[1])) {
       resultado.numeroInstalacao = instalacao[1];
@@ -883,19 +1018,41 @@ function extrairLeiauteB(original, t, resultado) {
     }
   }
 
-  const competencia = t.match(
+  // Trio do talão: tenta as formas adjacentes; se o OCR intercalou os
+  // rótulos, usa a janela após "UC:" (instalação, competência, vencimento,
+  // valor aparecem como sequência de tokens).
+  let competencia = t.match(
     /\bMES\/ANO\s+((?:0[1-9]|1[0-2])\/(?:20\d{2}))\b/
   );
+  let vencimento = t.match(/\bVENCIMENTO\s+(\d{2}\/\d{2}\/\d{4})\b/);
+  let valor = t.match(/\bVALOR A PAGAR\s+R\$\s*([\d.]+,\d{2})/);
+
+  if (!competencia || !vencimento || !valor) {
+    const rotuloUC = /\bUC\s*:?/.exec(t) || /\bUC\b/.exec(t);
+    if (rotuloUC) {
+      const janela = t.slice(rotuloUC.index, rotuloUC.index + 420);
+
+      if (!competencia) {
+        const m = janela.match(/\b((?:0[1-9]|1[0-2])\/(?:20\d{2}))\b/);
+        if (m) competencia = m;
+      }
+      if (!vencimento) {
+        const m = janela.match(/\b(\d{2}\/\d{2}\/\d{4})\b/);
+        if (m) vencimento = m;
+      }
+      if (!valor) {
+        const m = janela.match(/\bR\$\s*([\d.]+,\d{2})/);
+        if (m) valor = m;
+      }
+    }
+  }
+
   if (competencia) {
     resultado.competencia = competencia[1];
   }
-
-  const vencimento = t.match(/\bVENCIMENTO\s+(\d{2}\/\d{2}\/\d{4})\b/);
   if (vencimento) {
     resultado.vencimento = vencimento[1];
   }
-
-  const valor = t.match(/\bVALOR A PAGAR\s+R\$\s*([\d.]+,\d{2})/);
   if (valor) {
     resultado.valor = converterValorHistorico(valor[1]);
   }
@@ -946,6 +1103,11 @@ function extrairLeiauteB(original, t, resultado) {
     resultado.unidade = identificarUnidadePorEndereco(resultado.endereco);
   }
 
+  if (!/VALOR A PAGAR/.test(t)) {
+    resultado.observacoes +=
+      'Talão sem o rótulo "VALOR A PAGAR" no OCR; ';
+  }
+
   resultado.observacoes +=
     'Leiaute B (plpdf 2.3.1): extraído pelo extrator específico. ';
 }
@@ -965,8 +1127,17 @@ function extrairLeiauteC(original, t, resultado) {
   // instalação aparece como número isolado de 8 dígitos logo após o
   // número da tensão ("127-127 117 133"), no cabeçalho da titular.
   let instalacao = t.match(/\bUC\s*:\s*(\d{8})\b/);
-  if (!instalacao) {
-    instalacao = t.match(/\b\d{3}-\d{3}\s+\d{3}\s+\d{3}\s+TIPO DE TARIFA:[A-Z_0-9 ]*?\s+(\d{8})\b/);
+  if (!instalacao || !validarInstalacaoDV10(instalacao[1])) {
+    // Sem o bloco DANFE, a instalação é o número isolado de 8 dígitos
+    // logo após a tensão/“Tipo de Tarifa” no cabeçalho do corpo.
+    const pelaTensao = t.match(/\b\d{3}-?\d{3}\s+\d{3}\s+\d{3}\s+TIPO DE TARIFA:[A-Z_0-9 ]*?\s+(\d{8})\b/);
+    if (pelaTensao) instalacao = pelaTensao;
+  }
+  if (!instalacao || !validarInstalacaoDV10(instalacao[1])) {
+    // Último recurso: melhor candidata por DV10+contexto (tolera qualquer
+    // ordenação de blocos do OCR; exclui geradora/medidor/NF/chave).
+    const titular = encontrarInstalacaoTitular(t, 50);
+    if (titular) instalacao = [titular, titular];
   }
   if (instalacao) {
     if (validarInstalacaoDV10(instalacao[1])) {
@@ -1051,8 +1222,23 @@ function extrairLeiauteC(original, t, resultado) {
     resultado.unidade = identificarUnidadePorEndereco(resultado.endereco);
   }
 
+  // Sem bloco DANFE e sem instalação no OCR: a unidade pode vir do
+  // endereço, mas a UC do cadastro NÃO é presumida (sem instalação não
+  // há como saber a UC). A linha fica marcada como incompleta em
+  // observacoes e será reprocessada (ehLinhaPendente) até ter instalação.
+  if (
+    !/VALOR COBRADO/.test(t) &&
+    !resultado.numeroInstalacao &&
+    resultado.unidade !== 'NÃO IDENTIFICADA'
+  ) {
+    resultado.observacoes +=
+      'Sem bloco DANFE e sem instalação no OCR; unidade pelo endereço, ' +
+      'UC/instalação pendentes. ';
+  }
+
   resultado.observacoes +=
-    'Leiaute C (plpdf 4.9.6): extraído pelo extrator específico. ';
+    'Leiaute C (plpdf 4.9.6): extraído pelo extrator específico. ' +
+    (!/VALOR COBRADO/.test(t) ? '(sem bloco DANFE) ' : '');
 }
 
 
@@ -1608,6 +1794,123 @@ function extrairDadosPDFHistorico(texto, nomeArquivo, assunto) {
 
 
 /**
+ * Diagnóstico rápido (planilha temporária, sem Gmail): verifica se o
+ * código executado é o atual e como um PDF específico é interpretado
+ * pelo OCR do Google. Rode pelo editor e leia o log.
+ * NÃO altera a planilha de inventário.
+ */
+function diagnosticoRapido() {
+  Logger.log('=== DIAGNÓSTICO RÁPIDO ===');
+  Logger.log('Código carregado: identificarVersaoLayout presente = ' +
+    (typeof identificarVersaoLayout === 'function'));
+
+  const textoTeste =
+    '127-127 117 133 Tipo de Tarifa: B1_CONVENC 25213679 7054542 ' +
+    'JOAO BATISTA DE ABREU CAMPOS CPF - ***1262500*-** ' +
+    'RUA GEN COUTO DE MAGALHAES, 1155 - AP 00904 SAO JOAO / HIGIENOPOLIS ' +
+    'PORTO ALEGRE - RS - CEP 90540-131 RESIDENCIAL / RESIDENCIAL TRIFASICO ' +
+    '12/2024 09/01/2025 R$91,98 NOTA FISCAL NO. 51753003 - SERIE 0 ' +
+    'CONSULTE CHAVE DE ACESSO EM: HTTPS://DFE-PORTAL.SVRS.RS.GOV.BR';
+  Logger.log('Layout do texto de teste (esperado C): ' +
+    identificarVersaoLayout(textoTeste));
+
+  const r = extrairDadosPDFHistorico(textoTeste, '01-202445406852781.pdf', '');
+  Logger.log('Extração do teste: layout=' + r.versaoLayout +
+    ' | unidade=' + r.unidade +
+    ' | instalação=' + (r.numeroInstalacao || '-') +
+    ' | UC=' + (r.uc || '-') +
+    ' | competência=' + (r.competencia || '-') +
+    ' | valor=' + (r.valor === '' ? '-' : r.valor));
+
+  Logger.log('=== FIM DO DIAGNÓSTICO ===');
+}
+
+/**
+ * Diagnóstico de UM pdf: converte com OCR do Google, imprime o início do
+ * texto e os contadores de marcadores, e o resultado do parser. Use em
+ * vez de adivinhar: é isso que distingue "variante de layout" de "OCR
+ * intercalou/lê errado". NÃO altera a planilha de inventário.
+ *
+ * Como usar: edite NOME_PDF_PARA_DIAGNOSTICO abaixo (ou rode
+ * diagnosticoPDF('01-202445406852781.pdf') pelo console do editor,
+ * se disponível) e execute.
+ */
+const NOME_PDF_PARA_DIAGNOSTICO = '01-202445214690415.pdf';
+
+function diagnosticoPDF(nomePdf) {
+  const alvo = String(nomePdf || NOME_PDF_PARA_DIAGNOSTICO).trim();
+  const consulta =
+    'label:Faturas from:(ContaPorEmail@ceee.com.br) has:attachment filename:pdf';
+
+  Logger.log('=== DIAGNÓSTICO PDF: ' + alvo + ' ===');
+
+  let anexoEncontrado = null;
+  let assuntoEncontrado = '';
+
+  let inicio = 0;
+  while (!anexoEncontrado && inicio < 2000) {
+    const conversas = GmailApp.search(consulta, inicio, 100);
+    if (!conversas || conversas.length === 0) break;
+    inicio += conversas.length;
+
+    for (const conversa of conversas) {
+      for (const mensagem of conversa.getMessages()) {
+        for (const anexo of mensagem.getAttachments({
+          includeInlineImages: false,
+          includeAttachments: true
+        })) {
+          if (String(anexo.getName() || '') === alvo) {
+            anexoEncontrado = anexo;
+            assuntoEncontrado = mensagem.getSubject() || '';
+            break;
+          }
+        }
+        if (anexoEncontrado) break;
+      }
+      if (anexoEncontrado) break;
+    }
+  }
+
+  if (!anexoEncontrado) {
+    Logger.log('PDF não localizado no Gmail: ' + alvo);
+    return;
+  }
+
+  const texto = extrairTextoPDFTemporario(anexoEncontrado);
+  const t = normalizarTextoHistorico(texto);
+  const parcial = t.substring(0, 900);
+
+  Logger.log('Assunto: ' + assuntoEncontrado);
+  Logger.log('Chars (bruto/normalizado): ' + String(texto || '').length +
+    ' / ' + t.length);
+  Logger.log('Layout calculado: ' + identificarVersaoLayout(t));
+  Logger.log('Início normalizado: ' + parcial);
+
+  const contadores = {
+    'UC:': (t.match(/\bUC\s*:/g) || []).length,
+    'MES/ANO': (t.match(/MES\/ANO/g) || []).length,
+    'VALOR A PAGAR': (t.match(/VALOR A PAGAR/g) || []).length,
+    'VALOR COBRADO': (t.match(/VALOR COBRADO/g) || []).length,
+    'NOTA FISCAL': (t.match(/NOTA FISCAL/g) || []).length,
+    'CHAVE DE ACESSO': (t.match(/CHAVE DE ACESSO/g) || []).length,
+    'TIPO DE TARIFA': (t.match(/TIPO DE TARIFA/g) || []).length,
+    '8dig_validos': coletarCandidatasInstalacao(t).length
+  };
+  Logger.log('Marcadores: ' + JSON.stringify(contadores));
+
+  const r = extrairDadosPDFHistorico(texto, alvo, assuntoEncontrado);
+  Logger.log('Resultado: layout=' + r.versaoLayout +
+    ' | unidade=' + r.unidade +
+    ' | instalação=' + (r.numeroInstalacao || '-') +
+    ' | UC=' + (r.uc || '-') +
+    ' | competência=' + (r.competencia || '-') +
+    ' | vencimento=' + (r.vencimento || '-') +
+    ' | valor=' + (r.valor === '' ? '-' : r.valor) +
+    ' | status=' + r.status);
+  Logger.log('=== FIM DO DIAGNÓSTICO PDF ===');
+}
+
+/**
  * Converte temporariamente o PDF e extrai seu texto.
  */
 function extrairTextoPDFTemporario(anexo) {
@@ -1685,34 +1988,30 @@ function processarInventarioHistorico() {
   const chavesExistentes = new Set();
 
   if (ultimaLinha > 1) {
-    const colunasHash = aba
-      .getRange(2, 1, ultimaLinha - 1, 1)
-      .getValues();
-    const colunasLogicas = aba
-      .getRange(2, 10, ultimaLinha - 1, 6)
-      .getValues();
-    const colunasStatus = aba
-      .getRange(2, 13, ultimaLinha - 1, 1)
-      .getValues();
-    const colunasLayout = aba
-      .getRange(2, 17, ultimaLinha - 1, 1)
+    // Uma única leitura (colunas A..Q): evita depender de getLastColumn()
+    // para a coluna Q e de leituras separadas que podem dessincronizar.
+    const todas = aba
+      .getRange(2, 1, ultimaLinha - 1, 17)
       .getValues();
 
-    colunasHash.forEach((linha, i) => {
+    todas.forEach((linha, i) => {
       const hash = linha[0];
       if (!hash) return;
       hashesExistentes.add(hash);
-      const status = String(colunasStatus[i][0] || '');
-      const layout = String(colunasLayout[i][0] || '');
-      if (ehLinhaPendente(status, layout)) {
+      const status = String(linha[12] || '');
+      const layout = String(linha[16] || '');
+      if (ehLinhaPendente(status, layout, linha[15], linha[4])) {
         pendentesPorHash[hash] = i + 2;
       }
-    });
-
-    colunasLogicas.forEach(linha => {
-      const chave = chaveLogicaFatura(linha[5], linha[0], linha[2]);
+      const chave = chaveLogicaFatura(linha[14], linha[9], linha[11]);
       if (chave) chavesExistentes.add(chave);
     });
+
+    Logger.log(
+      'Linhas existentes: ' + hashesExistentes.size +
+      ' | pendentes para reprocessar: ' +
+      Object.keys(pendentesPorHash).length
+    );
   }
 
   let processados = 0;
@@ -1831,8 +2130,14 @@ function processarInventarioHistorico() {
           ];
 
           if (linhaPendente) {
-            // Atualiza a linha pendente no lugar (sem apagar nada na mão).
+            // Atualiza a linha pendente no lugar (sem apagar nada na mão)
+            // e grava IMEDIATAMENTE: se a execução atingir o limite de
+            // tempo do Apps Script no meio do lote, o que já foi corrigido
+            // não se perde (antes as atualizações só eram gravadas no fim).
             atualizacoes.push({ linha: linhaPendente, valores: linhaValores });
+            aba.getRange(linhaPendente, 1, 1, 17)
+              .setValues([linhaValores]);
+            Logger.log('Linha ' + linhaPendente + ' atualizada: ' + nome);
           } else {
             novasLinhas.push(linhaValores);
           }
@@ -1880,12 +2185,8 @@ function processarInventarioHistorico() {
     ).setValues(novasLinhas);
   }
 
-  // Atualiza, no lugar, todas as linhas pendentes reprocessadas nesta
-  // execução (hashes já conhecidos: é a correção sem apagar nada na mão).
-  for (const atualizacao of atualizacoes) {
-    aba.getRange(atualizacao.linha, 1, 1, 17)
-      .setValues([atualizacao.valores]);
-  }
+  // (As linhas pendentes já foram gravadas no lugar, uma a uma, durante
+  // o processamento — ver logo acima; aqui nada mais precisa ser feito.)
 
   Logger.log('--------------------------------');
   Logger.log('Conversas examinadas: ' + totalConversas);
@@ -1905,13 +2206,25 @@ function processarInventarioHistorico() {
 }
 
 // Uma linha é "pendente" quando deve ser reprocessada na próxima execução
-// em vez de apenas deduplicada por hash: status PENDENTE (incl. o legado
-// "PENDENTE") ou layout DESCONHECIDO. Linhas já identificadas nunca são
-// tocadas. Função pura (testável localmente, sem Sheets).
-function ehLinhaPendente(status, layout) {
+// em vez de apenas deduplicada por hash:
+//   - status PENDENTE (incl. o legado "PENDENTE") ou layout DESCONHECIDO;
+//   - layout B/C/D com instalação/UC ausentes (ex.: C de 2024 sem o bloco
+//     DANFE, em que o OCR não isolou a instalação — a unidade veio só do
+//     endereço). Sem a instalação, o reprocessamento é a única chance de
+//     corrigir; linhas completas nunca são tocadas.
+// Assinatura (status, layout, instalacao, uc) mantém compatibilidade com
+// as chamadas antigas de 2 argumentos. Função pura (testável localmente).
+function ehLinhaPendente(status, layout, instalacao, uc) {
   const s = String(status || '').toUpperCase();
-  const l = String(layout || '').toUpperCase();
-  return s.indexOf('PENDENTE') !== -1 || l === 'DESCONHECIDO';
+  const l = String(layout || '').toUpperCase().trim();
+  if (s.indexOf('PENDENTE') !== -1 || l === 'DESCONHECIDO') return true;
+
+  const inst = String(instalacao || '').replace(/\D/g, '');
+  const ucLimpa = String(uc || '').trim();
+  if ((l === 'B' || l === 'C' || l === 'D') && (!inst || !ucLimpa)) {
+    return true;
+  }
+  return false;
 }
 
 // Chave lógica de deduplicação: unidade|competência|valor (valor com 2
